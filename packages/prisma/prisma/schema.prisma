@@ -1,0 +1,190 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // In .env: DATABASE_URL="postgresql://...?schema=public"
+  // Keeping schema=public ensures all migrations target the shared platform schema only.
+  url = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PLATFORM DATA  (lives in the "public" PostgreSQL schema)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Singleton row — global platform configuration owned by the super-admin.
+model Platform {
+  id           String   @id @default(uuid())
+  name         String   @default("Mart Platform")
+  supportEmail String
+  logoUrl      String?
+  /// JSON blob for arbitrary platform-wide settings (feature flags, etc.)
+  settings     Json     @default("{}")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("platforms")
+}
+
+/// One row per merchant store.  `schemaName` is the PostgreSQL schema
+/// (e.g. "tenant_550e8400") that holds all per-tenant tables.
+model Tenant {
+  id           String       @id @default(uuid())
+  name         String
+  subdomain    String       @unique
+  customDomain String?      @unique
+  plan         TenantPlan   @default(FREE)
+  status       TenantStatus @default(PENDING)
+  /// PostgreSQL schema name — derived from id at creation time.
+  schemaName   String       @unique
+  featureFlags Json         @default("{}")
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  users         TenantUser[]
+  refreshTokens RefreshToken[]
+
+  @@index([subdomain])
+  @@index([customDomain])
+  @@index([status])
+  @@map("tenants")
+}
+
+/// Staff accounts that belong to a tenant.  Owners are created alongside the
+/// Tenant row during merchant sign-up.
+model TenantUser {
+  id           String    @id @default(uuid())
+  tenantId     String
+  email        String
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         UserRole  @default(STAFF)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+
+  /// Email must be unique within a tenant — two separate tenants can share the same email.
+  @@unique([tenantId, email])
+  @@index([email])
+  @@map("tenant_users")
+}
+
+/// Stateless JWT refresh tokens stored for rotation + revocation.
+model RefreshToken {
+  id        String    @id @default(uuid())
+  token     String    @unique
+  userId    String
+  tenantId  String
+  expiresAt DateTime
+  isRevoked Boolean   @default(false)
+  createdAt DateTime  @default(now())
+
+  user   TenantUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([userId])
+  @@index([tenantId])
+  @@map("refresh_tokens")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PLATFORM ADMIN  (super-admin accounts — platform owner level)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Platform-level administrator accounts.  These are completely separate from
+/// TenantUser — they have no tenant affiliation and authenticate with a JWT
+/// that carries `isSuperAdmin: true`.
+model PlatformAdmin {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  refreshTokens PlatformAdminRefreshToken[]
+
+  @@index([email])
+  @@map("platform_admins")
+}
+
+/// Refresh tokens issued exclusively for PlatformAdmin accounts.
+model PlatformAdminRefreshToken {
+  id        String        @id @default(uuid())
+  token     String        @unique
+  adminId   String
+  expiresAt DateTime
+  isRevoked Boolean       @default(false)
+  createdAt DateTime      @default(now())
+
+  admin PlatformAdmin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([adminId])
+  @@map("platform_admin_refresh_tokens")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PLATFORM LOGS  (error / event logs per tenant, visible in super-admin panel)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Structured log entries written by the API for audit / debugging.
+/// `tenantId` is null for platform-level events (no tenant context).
+model TenantLog {
+  id        String   @id @default(uuid())
+  /// null = platform-level event (e.g. a new tenant was registered)
+  tenantId  String?
+  level     LogLevel
+  message   String
+  /// Source module / class (e.g. "OrdersService", "PaymentsService")
+  context   String?
+  /// Arbitrary JSON payload (stack trace, request body, etc.)
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([level])
+  @@index([createdAt])
+  @@map("tenant_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum TenantPlan {
+  FREE
+  PRO
+  BUSINESS
+  ENTERPRISE
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  PENDING
+  DELETED
+}
+
+enum UserRole {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+enum LogLevel {
+  DEBUG
+  INFO
+  WARN
+  ERROR
+}
